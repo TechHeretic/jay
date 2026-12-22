@@ -56,6 +56,9 @@ use thiserror::Error;
 use uapi::OwnedFd;
 use uapi::c;
 
+#[cfg(test)]
+mod tests;
+
 struct Latched {
     pass: GfxRenderPass,
     damage_count: u64,
@@ -66,7 +69,7 @@ struct Latched {
 #[derive(Debug)]
 pub struct DirectScanoutCache {
     dmabuf: Weak<DmaBuf>,
-    fb: Option<Rc<DrmFramebuffer>>,
+    fb: Rc<DrmFramebuffer>,
 }
 
 #[jay_hash]
@@ -75,6 +78,10 @@ pub struct DirectScanoutKey {
     dma_buf_id: DmaBufId,
     plane: DrmPlane,
     crtc: DrmCrtc,
+    crtc_x: i32,
+    crtc_y: i32,
+    crtc_width: i32,
+    crtc_height: i32,
     src: ColorDescriptionId,
     dst: ColorDescriptionId,
     intent: RenderIntent,
@@ -165,8 +172,10 @@ pub enum MetalDirectScanoutError {
     Shm,
     #[error("The buffer is already marked as impossible")]
     MarkedImpossible,
-    #[error("The buffer could not imported as a framebuffer")]
+    #[error("The buffer could not be imported as a framebuffer")]
     ImportFb,
+    #[error("The framebuffer import is unsupported or invalid")]
+    InvalidFb,
     #[error("The buffer format is not supported")]
     UnsupportedFormat,
     #[error("The modifier is not supported")]
@@ -175,6 +184,16 @@ pub enum MetalDirectScanoutError {
     NoCmProgramming,
     #[error("The commit failed")]
     Commit,
+}
+
+fn cacheable_scanout_error(error: &DrmError) -> bool {
+    matches!(
+        error,
+        DrmError::UnsupportedModifier(_)
+            | DrmError::GemHandle(OsError(c::EINVAL | c::EOPNOTSUPP))
+            | DrmError::AddFb(OsError(c::EINVAL | c::ERANGE | c::EOPNOTSUPP))
+            | DrmError::Atomic(OsError(c::EINVAL))
+    )
 }
 
 impl MetalConnector {
@@ -367,7 +386,12 @@ impl MetalConnector {
                 &mut connector_drm_state,
             );
             if new_res.is_ok() {
-                self.scanout_impossible_cache.insert(dsk, ());
+                // A successful fallback can also follow a transient commit failure.
+                if let MetalError::Commit(e) = error
+                    && cacheable_scanout_error(e)
+                {
+                    self.scanout_impossible_cache.insert(dsk, ());
+                }
                 let log = self.handle_direct_scanout_error(MetalDirectScanoutError::Commit);
                 if log {
                     log::debug!("Commit error: {}", ErrorFmt(error));
@@ -784,6 +808,10 @@ impl MetalConnector {
             dma_buf_id: dmabuf.id,
             plane: plane.id,
             crtc: crtc.id,
+            crtc_x: position.crtc_x,
+            crtc_y: position.crtc_y,
+            crtc_width: position.crtc_width,
+            crtc_height: position.crtc_height,
             src: ct.cd.id,
             dst: cd.id,
             intent: ct.render_intent,
@@ -796,7 +824,13 @@ impl MetalConnector {
             return Err(MetalDirectScanoutError::MarkedImpossible);
         }
         let res = self.prepare_direct_scanout2(plane, crtc, gamma_lut, cd, ct, dmabuf);
-        if res.is_err() {
+        if let Err(
+            MetalDirectScanoutError::UnsupportedFormat
+            | MetalDirectScanoutError::UnsupportedModifier
+            | MetalDirectScanoutError::InvalidFb
+            | MetalDirectScanoutError::NoCmProgramming,
+        ) = &res
+        {
             self.scanout_impossible_cache.insert(key, ());
         }
         res.map(|(fb, cm_programming)| {
@@ -854,7 +888,7 @@ impl MetalConnector {
     ) -> Result<Rc<DrmFramebuffer>, MetalDirectScanoutError> {
         let mut cache = self.scanout_buffers.borrow_mut();
         if let Some(buffer) = cache.get(&dmabuf.id) {
-            return buffer.fb.clone().ok_or(MetalDirectScanoutError::ImportFb);
+            return Ok(buffer.fb.clone());
         }
         let format = 'format: {
             if let Some(f) = plane.formats.get(&dmabuf.format.drm) {
@@ -876,13 +910,17 @@ impl MetalConnector {
             .master
             .add_fb(dmabuf, Some(format.format), &format.modifiers)
         {
-            Ok(fb) => Some(Rc::new(fb)),
+            Ok(fb) => Rc::new(fb),
             Err(e) => {
                 log::debug!(
                     "Could not import dmabuf for direct scanout: {}",
-                    ErrorFmt(e)
+                    ErrorFmt(&e)
                 );
-                None
+                return Err(if cacheable_scanout_error(&e) {
+                    MetalDirectScanoutError::InvalidFb
+                } else {
+                    MetalDirectScanoutError::ImportFb
+                });
             }
         };
         cache.insert(
@@ -892,7 +930,7 @@ impl MetalConnector {
                 fb: fb.clone(),
             },
         );
-        fb.ok_or(MetalDirectScanoutError::ImportFb)
+        Ok(fb)
     }
 
     fn prepare_present_fb(

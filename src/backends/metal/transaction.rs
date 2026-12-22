@@ -1039,6 +1039,10 @@ impl MetalDeviceTransactionWithChange {
             }
         }
         for (_, connector) in &mut slf.connectors {
+            // A change on another CRTC can free bandwidth needed for scanout.
+            if c.is_not_empty() {
+                connector.obj.scanout_impossible_cache.clear();
+            }
             if !connector.changed.get() {
                 continue;
             }
